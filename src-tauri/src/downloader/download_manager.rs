@@ -21,15 +21,21 @@ use crate::{
     types::Comic,
 };
 
+use super::image_concurrency::ImageConcurrency;
+
 pub struct DownloadManager {
     pub app: AppHandle,
     pub chapter_sem: Arc<Semaphore>,
-    pub img_sem: Arc<Semaphore>,
+    pub(super) image_concurrency: ImageConcurrency,
     pub byte_per_sec: Arc<AtomicU64>,
     download_tasks: RwLock<HashMap<i64, Arc<DownloadTask>>>,
 }
 
 impl DownloadManager {
+    pub(crate) fn set_image_concurrency(&self, limit: usize) {
+        self.image_concurrency.set_limit(limit);
+    }
+
     pub fn new(app: &AppHandle) -> Self {
         let (chapter_concurrency, img_concurrency) = {
             let config = app.get_config();
@@ -40,7 +46,7 @@ impl DownloadManager {
         let manager = DownloadManager {
             app: app.clone(),
             chapter_sem: Arc::new(Semaphore::new(chapter_concurrency)),
-            img_sem: Arc::new(Semaphore::new(img_concurrency)),
+            image_concurrency: ImageConcurrency::new(img_concurrency),
             byte_per_sec: Arc::new(AtomicU64::new(0)),
             download_tasks: RwLock::new(HashMap::new()),
         };

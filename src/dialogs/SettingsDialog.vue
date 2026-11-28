@@ -81,7 +81,6 @@ async function showConfigPathInFileManager() {
                 class="w-full"
                 v-model:value="store.config.imgConcurrency"
                 size="small"
-                @update-value="message.warning('对图片并发数的修改需要重启才能生效')"
                 :min="1"
                 :parse="(x: string) => Number(x)" />
             </n-input-group>

@@ -5,10 +5,7 @@ use std::{
 };
 
 use tauri::AppHandle;
-use tokio::{
-    sync::{watch, SemaphorePermit},
-    time::sleep,
-};
+use tokio::{sync::watch, time::sleep};
 use tracing::instrument;
 
 use crate::{
@@ -16,6 +13,8 @@ use crate::{
     extensions::{AppHandleExt, EyreReportToMessage},
     manhuagui_client::ManhuaguiClient,
 };
+
+use super::image_concurrency::ImagePermit;
 
 pub struct DownloadImgTask {
     app: AppHandle,
@@ -141,35 +140,23 @@ impl DownloadImgTask {
     }
 
     #[instrument(level = "error", skip_all)]
-    async fn acquire_img_permit<'a>(&'a self, permit: &mut Option<SemaphorePermit<'a>>) {
+    async fn acquire_img_permit<'a>(&'a self, permit: &mut Option<ImagePermit<'a>>) {
         tracing::trace!("图片开始排队");
 
-        *permit = match permit.take() {
-            Some(permit) => Some(permit),
-            None => match self
-                .app
+        *permit = Some(
+            self.app
                 .get_download_manager()
                 .inner()
-                .img_sem
+                .image_concurrency
                 .acquire()
-                .await
-                .map_err(eyre::Report::from)
-            {
-                Ok(permit) => Some(permit),
-                Err(err) => {
-                    let err_title = "获取下载图片的permit失败";
-                    let message = err.to_message();
-                    tracing::error!(err_title, message);
-                    return;
-                }
-            },
-        };
+                .await,
+        );
     }
 
     #[instrument(level = "error", skip_all)]
     async fn handle_state_change<'a>(
         &'a self,
-        permit: &mut Option<SemaphorePermit<'a>>,
+        permit: &mut Option<ImagePermit<'a>>,
         state_receiver: &mut watch::Receiver<DownloadTaskState>,
     ) {
         let state = *state_receiver.borrow();
@@ -189,7 +176,7 @@ impl DownloadImgTask {
     }
 
     #[instrument(level = "error", skip_all)]
-    async fn handle_delete_receiver_change<'a>(&'a self, permit: &mut Option<SemaphorePermit<'a>>) {
+    async fn handle_delete_receiver_change<'a>(&'a self, permit: &mut Option<ImagePermit<'a>>) {
         if permit.is_some() {
             sleep(Duration::from_millis(100)).await;
         }
