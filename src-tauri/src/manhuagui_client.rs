@@ -3,9 +3,12 @@ use std::{sync::Arc, time::Duration};
 use bytes::Bytes;
 use eyre::{eyre, OptionExt, WrapErr};
 use parking_lot::RwLock;
-use reqwest::StatusCode;
+use reqwest::{Client, StatusCode};
 use reqwest_middleware::ClientWithMiddleware;
-use reqwest_retry::{policies::ExponentialBackoff, Jitter, RetryTransientMiddleware};
+use reqwest_retry::{
+    default_on_request_failure, default_on_request_success, policies::ExponentialBackoff, Jitter,
+    RetryTransientMiddleware, Retryable,
+};
 use serde_json::json;
 use tauri::AppHandle;
 use tracing::instrument;
@@ -21,7 +24,7 @@ use crate::{
 pub struct ManhuaguiClient {
     app: AppHandle,
     api_client: Arc<RwLock<ClientWithMiddleware>>,
-    img_client: Arc<RwLock<ClientWithMiddleware>>,
+    img_client: Arc<RwLock<Client>>,
 }
 
 impl ManhuaguiClient {
@@ -178,23 +181,8 @@ impl ManhuaguiClient {
 
     #[instrument(level = "error", skip_all, fields(url = url))]
     pub async fn get_img_bytes(&self, url: &str) -> eyre::Result<Bytes> {
-        // 发送下载图片请求
-        let request = self
-            .img_client
-            .read()
-            .get(url)
-            .header("referer", "https://www.manhuagui.com/");
-        let http_resp = request.send_with_timeout_msg().await?;
-        // 检查http响应状态码
-        let status = http_resp.status();
-        if status != StatusCode::OK {
-            let body = http_resp.text().await?;
-            return Err(eyre!("预料之外的状态码({status}): {body}"));
-        }
-        // 读取图片数据
-        let image_data = http_resp.bytes().await?;
-
-        Ok(image_data)
+        let client = self.img_client.read().clone();
+        download_image(&client, url).await
     }
 
     #[instrument(level = "error", skip_all, fields(page_num = page_num))]
@@ -217,6 +205,62 @@ impl ManhuaguiClient {
     }
 }
 
+async fn download_image(client: &Client, url: &str) -> eyre::Result<Bytes> {
+    const MAX_RETRIES: u32 = 10;
+    const MAX_DELAY: Duration = Duration::from_secs(5);
+    let mut delay = Duration::from_millis(100);
+
+    let mut retries = 0;
+
+    loop {
+        let response = client
+            .get(url)
+            .header("referer", "https://www.manhuagui.com/")
+            .send()
+            .await;
+
+        let can_retry = retries < MAX_RETRIES;
+        let error = match response {
+            Ok(response) if response.status() == StatusCode::OK => match response.bytes().await {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) if can_retry => eyre::Report::new(error),
+                Err(error) => return Err(error.into()),
+            },
+            Ok(response) => {
+                let status = response.status();
+                if can_retry
+                    && matches!(
+                        default_on_request_success(&response),
+                        Some(Retryable::Transient)
+                    )
+                {
+                    eyre!("预料之外的状态码({status})")
+                } else {
+                    let body = response.text().await?;
+                    return Err(eyre!("预料之外的状态码({status}): {body}"));
+                }
+            }
+            Err(error) => {
+                let error = reqwest_middleware::Error::Reqwest(error);
+                if !can_retry
+                    || !matches!(
+                        default_on_request_failure(&error),
+                        Some(Retryable::Transient)
+                    )
+                {
+                    return Err(error.into());
+                }
+                eyre::Report::new(error)
+            }
+        };
+
+        retries += 1;
+        tracing::debug!(retry = retries, ?delay, %error, "重试下载图片");
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_DELAY);
+    }
+}
+
 fn create_api_client(app: &AppHandle) -> ClientWithMiddleware {
     let retry_policy = ExponentialBackoff::builder()
         .base(1) // 指数为1，保证重试间隔为1秒不变
@@ -235,17 +279,11 @@ fn create_api_client(app: &AppHandle) -> ClientWithMiddleware {
         .build()
 }
 
-fn create_img_client(app: &AppHandle) -> ClientWithMiddleware {
-    let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
-
-    let client = reqwest::ClientBuilder::new()
+fn create_img_client(app: &AppHandle) -> Client {
+    Client::builder()
         .set_proxy(app, "img_client")
         .build()
-        .unwrap();
-
-    reqwest_middleware::ClientBuilder::new(client)
-        .with(RetryTransientMiddleware::new_with_policy(retry_policy))
-        .build()
+        .unwrap()
 }
 
 trait ClientBuilderExt {
@@ -275,5 +313,47 @@ impl ClientBuilderExt for reqwest::ClientBuilder {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::timeout,
+    };
+
+    #[tokio::test]
+    async fn retries_when_image_body_is_truncated() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/image.jpg", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for body in ["ab", "abc"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{body}"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let image = timeout(Duration::from_secs(3), download_image(&client, &url))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(image, Bytes::from_static(b"abc"));
+        server.await.unwrap();
     }
 }
