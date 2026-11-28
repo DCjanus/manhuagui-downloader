@@ -59,7 +59,12 @@ impl Drop for ImagePermit<'_> {
 #[cfg(test)]
 mod tests {
     use super::ImageConcurrency;
-    use futures::poll;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn poll<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }
 
     #[tokio::test]
     async fn resizing_applies_to_waiting_downloads() {
@@ -68,24 +73,24 @@ mod tests {
         let second = concurrency.acquire().await;
         let waiting = concurrency.acquire();
         tokio::pin!(waiting);
-        assert!(poll!(&mut waiting).is_pending());
+        assert!(poll(waiting.as_mut()).is_pending());
 
         concurrency.set_limit(1);
         drop(first);
-        assert!(poll!(&mut waiting).is_pending());
+        assert!(poll(waiting.as_mut()).is_pending());
 
         concurrency.set_limit(2);
-        let std::task::Poll::Ready(third) = poll!(&mut waiting) else {
+        let Poll::Ready(third) = poll(waiting.as_mut()) else {
             panic!("an increase should free a slot");
         };
         let waiting = concurrency.acquire();
         tokio::pin!(waiting);
-        assert!(poll!(&mut waiting).is_pending());
+        assert!(poll(waiting.as_mut()).is_pending());
 
         concurrency.set_limit(1);
         drop(second);
-        assert!(poll!(&mut waiting).is_pending());
+        assert!(poll(waiting.as_mut()).is_pending());
         drop(third);
-        assert!(poll!(&mut waiting).is_ready());
+        assert!(poll(waiting.as_mut()).is_ready());
     }
 }
